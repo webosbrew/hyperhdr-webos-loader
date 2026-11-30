@@ -150,6 +150,19 @@ LSMethod methods[] = {
     { 0, 0, 0 }
 };
 
+static bool json_string_equals(jvalue_ref obj, const char* key, const char* expected)
+{
+    jvalue_ref ref = jobject_get(obj, j_cstr_to_buffer(key));
+    if (!jis_string(ref)) {
+        return false;
+    }
+
+    raw_buffer buf = jstring_get(ref);
+    bool equal = strcmp(buf.m_str, expected) == 0;
+    jstring_free_buffer(buf);
+    return equal;
+}
+
 static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
     JSchemaInfo schema;
@@ -167,28 +180,29 @@ static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg,
         return true;
     }
 
-    jvalue_ref state_ref = jobject_get(parsed, j_cstr_to_buffer("state"));
-    if (!jis_valid(state_ref)) {
+    if (!jis_string(jobject_get(parsed, j_cstr_to_buffer("state")))) {
         DBG("power_callback: luna-reply does not contain 'state'");
         j_release(&parsed);
         return true;
     }
 
-    raw_buffer state_buf = jstring_get(state_ref);
-    const char* state_str = state_buf.m_str;
-    bool power_active = strcmp(state_str, "Active") == 0;
+    // A power-off is announced while state is still "Active" ("processing": "Request Power Off",
+    // "onOff": "off"). Waiting for the state to change misses a direct Active -> Suspend: the TV
+    // freezes right as the state flips, so the daemon never gets to blank and release the LEDs.
+    // Stop on the announcement instead; the plain {"state":"Active"} after a wake resumes it.
+    bool power_off_requested = json_string_equals(parsed, "onOff", "off");
+    bool should_run = json_string_equals(parsed, "state", "Active") && !power_off_requested;
 
-    if (!is_running(service->daemon_pid) && power_active && service->power_paused) {
+    if (!is_running(service->daemon_pid) && should_run && service->power_paused) {
         INFO("Resuming service after power pause");
         service->power_paused = false;
         daemon_start(service);
-    } else if (is_running(service->daemon_pid) && !power_active && !service->power_paused) {
+    } else if (is_running(service->daemon_pid) && !should_run && !service->power_paused) {
         INFO("Shutting down service due to power event...");
         service->power_paused = true;
         daemon_stop(service);
     }
 
-    jstring_free_buffer(state_buf);
     j_release(&parsed);
 
     return true;
