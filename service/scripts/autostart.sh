@@ -10,4 +10,4 @@ then
 fi
 
 # Start daemon
-luna-send -n 1 "luna://${SERVICE_NAME}/start" '{}' &
+luna-send -n 1 -w 3000 "luna://${SERVICE_NAME}/start" '{}' </dev/null &
