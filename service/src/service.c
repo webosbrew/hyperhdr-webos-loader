@@ -37,6 +37,12 @@ bool service_method_start(LSHandle* sh, LSMessage* msg, void* data)
     return true;
 }
 
+static gboolean quit_main_loop(gpointer data)
+{
+    g_main_loop_quit(data);
+    return G_SOURCE_REMOVE;
+}
+
 static bool shutdown_reply(LSHandle *handle, LSMessage *message, bool success, const char *status)
 {
     LSError error;
@@ -83,7 +89,8 @@ void service_daemon_exited(service_t *service)
         service->shutdown_timeout = 0;
         finish_shutdown(service, true, "Daemon stopped successfully");
         if (terminate) {
-            g_main_loop_quit(gmainLoop);
+            /* Let Luna flush the shutdown reply before unregistering the service. */
+            g_timeout_add(100, quit_main_loop, gmainLoop);
             return;
         }
     }
@@ -97,7 +104,7 @@ static bool request_shutdown(LSHandle *handle, LSMessage *message, service_t *se
 
     if (terminate && !is_running(service->daemon_pid)) {
         shutdown_reply(handle, message, true, "Daemon is not running");
-        g_main_loop_quit(gmainLoop);
+        g_timeout_add(100, quit_main_loop, gmainLoop);
         return true;
     }
 
