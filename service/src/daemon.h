@@ -10,7 +10,6 @@ char *daemon_version_cmdline();
 
 int daemon_spawn(pid_t *pid);
 int daemon_terminate(service_t *service);
-void *execution_task(void *data);
 
 int daemon_start(service_t* service);
 int daemon_stop(service_t* service);

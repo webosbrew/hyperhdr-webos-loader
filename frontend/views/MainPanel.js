@@ -200,7 +200,7 @@ module.exports = kind({
   },
   onTermination: function (sender, evt) {
     console.info("onTermination");
-    this.set('resultText',"Native service terminated - Please restart the app!");
+    this.set('resultText', evt.returnValue ? "Native service terminated - Please restart the app!" : (evt.status || "Native service failed to terminate"));
   },
   onDaemonStart: function (sender, evt) {
     console.info("onDaemonStart");
@@ -217,7 +217,7 @@ module.exports = kind({
       this.set('daemonRunning', false);
       this.set('resultText', "Daemon stopped");
     } else {
-      this.set('resultText', "Daemon failed to stop");
+      this.set('resultText', evt.status || "Daemon failed to stop");
     }
   },
   onDaemonVersion: function (sender, evt) {

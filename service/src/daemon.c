@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
 #include <spawn.h>
@@ -69,55 +70,22 @@ int daemon_terminate(service_t *service)
         }
     }
 
-    if (service->execution_thread != (pthread_t) NULL) {
-        res = pthread_join(service->execution_thread, NULL);
-        if (res != 0) {
-            ERR("pthread_join failed, res=%d", res);
-            return 3;
-        }
-        service->execution_thread = (pthread_t) NULL;
-    }
-
     return res;
 }
 
-void *execution_task(void *data)
+static void daemon_exited(GPid pid, gint status, gpointer data)
 {
-    int res = 0;
-    int status = 0;
-    bool run_loop = true;
+    service_t *service = data;
 
-    service_t *service = (service_t *)data;
-
-    do {
-        if (service->daemon_pid <= 0) {
-            WARN("Invalid daemon PID: %d - exiting execution loop");
-            break;
-        }
-        res = waitpid(service->daemon_pid, &status, WNOHANG);
-
-        if (res == service->daemon_pid) {
-            if (WIFEXITED(status)) {
-                INFO("Child status: exited, status=%d\n", WEXITSTATUS(status));
-                run_loop = false;
-            } else if (WIFSIGNALED(status)) {
-                INFO("Child status: killed by signal %d\n", WTERMSIG(status));
-                run_loop = false;
-            } else if (WIFSTOPPED(status)) {
-                INFO("Child status: stopped by signal %d\n", WSTOPSIG(status));
-            } else if (WIFCONTINUED(status)) {
-                INFO("Child status: continued\n");
-            }
-        } else if (res == -1) {
-            ERR("waitpid: res=%d", res);
-            run_loop = false;
-        } else {
-            usleep(500 * 1000); // 500ms
-        }
-    } while (run_loop);
+    if (WIFEXITED(status)) {
+        INFO("Child exited, status=%d", WEXITSTATUS(status));
+    } else if (WIFSIGNALED(status)) {
+        INFO("Child killed by signal %d", WTERMSIG(status));
+    }
 
     service->daemon_pid = 0;
-    return NULL;
+    g_spawn_close_pid(pid);
+    service_daemon_exited(service);
 }
 
 int daemon_start(service_t* service)
@@ -139,11 +107,7 @@ int daemon_start(service_t* service)
         return 3;
     }
 
-    res = pthread_create(&service->execution_thread, NULL, execution_task, service);
-    if (res != 0) {
-        ERR("pthread_create failed, res=%d", res);
-        return 4;
-    }
+    g_child_watch_add(service->daemon_pid, daemon_exited, service);
 
     return 0;
 }
