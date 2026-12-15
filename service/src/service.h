@@ -2,7 +2,6 @@
 
 #include <unistd.h>
 #include <glib.h>
-#include <pthread.h>
 #include <luna-service2/lunaservice.h>
 
 #define LOG_NAME "hyperhdr-loader"
@@ -27,11 +26,14 @@ extern GMainLoop *gmainLoop;
 typedef struct {
     char *daemon_version;
     pid_t daemon_pid;
-    pthread_t execution_thread;
+    LSHandle *shutdown_handle;
+    LSMessage *shutdown_message;
+    guint shutdown_timeout;
+    bool terminate_requested;
     bool power_paused;
+    bool power_active;
 } service_t;
 
-int service_start(service_t* service);
-int service_stop(service_t* service);
+void service_daemon_exited(service_t *service);
 bool service_init(LSHandle *handle, GMainLoop* loop, service_t *service, LSError *lserror);
 bool service_destroy(LSHandle *handle, service_t *service, LSError *lserror);

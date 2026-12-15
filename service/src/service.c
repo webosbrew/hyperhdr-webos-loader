@@ -27,9 +27,6 @@ bool service_method_start(LSHandle* sh, LSMessage* msg, void* data)
         case 3:
             jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon failed to start, posix_spawn failed"));
             break;
-        case 4:
-            jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon failed to start, pthread_create failed"));
-            break;
         default:
             jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon failed to start, reason: Unknown"));
     }
@@ -40,33 +37,91 @@ bool service_method_start(LSHandle* sh, LSMessage* msg, void* data)
     return true;
 }
 
+static bool shutdown_reply(LSHandle *handle, LSMessage *message, bool success, const char *status)
+{
+    LSError error;
+    LSErrorInit(&error);
+    jvalue_ref reply = jobject_create();
+    jobject_set(reply, j_cstr_to_buffer("returnValue"), jboolean_create(success));
+    jobject_set(reply, j_cstr_to_buffer("status"), jstring_create(status));
+    LSMessageReply(handle, message, jvalue_tostring_simple(reply), &error);
+    j_release(&reply);
+    LSErrorFree(&error);
+    return true;
+}
+
+static void finish_shutdown(service_t *service, bool success, const char *status)
+{
+    shutdown_reply(service->shutdown_handle, service->shutdown_message, success, status);
+    LSMessageUnref(service->shutdown_message);
+    service->shutdown_message = NULL;
+    service->terminate_requested = false;
+}
+
+static gboolean shutdown_timed_out(gpointer data)
+{
+    service_t *service = data;
+    service->shutdown_timeout = 0;
+    WARN("Timed out waiting for HyperHDR to stop (PID %d)", service->daemon_pid);
+    finish_shutdown(service, false, "Timed out waiting for HyperHDR to stop");
+    return G_SOURCE_REMOVE;
+}
+
+static void resume_daemon(service_t *service)
+{
+    if (service->power_active && service->power_paused && !is_running(service->daemon_pid)) {
+        service->power_paused = false;
+        daemon_start(service);
+    }
+}
+
+void service_daemon_exited(service_t *service)
+{
+    if (service->shutdown_message) {
+        bool terminate = service->terminate_requested;
+        g_source_remove(service->shutdown_timeout);
+        service->shutdown_timeout = 0;
+        finish_shutdown(service, true, "Daemon stopped successfully");
+        if (terminate) {
+            g_main_loop_quit(gmainLoop);
+            return;
+        }
+    }
+    resume_daemon(service);
+}
+
+static bool request_shutdown(LSHandle *handle, LSMessage *message, service_t *service, bool terminate)
+{
+    if (service->shutdown_message)
+        return shutdown_reply(handle, message, false, "Shutdown already pending");
+
+    if (terminate && !is_running(service->daemon_pid)) {
+        shutdown_reply(handle, message, true, "Daemon is not running");
+        g_main_loop_quit(gmainLoop);
+        return true;
+    }
+
+    switch (daemon_stop(service)) {
+        case 0:
+            service->power_paused = false;
+            service->shutdown_handle = handle;
+            service->shutdown_message = message;
+            LSMessageRef(message);
+            service->terminate_requested = terminate;
+            service->shutdown_timeout = g_timeout_add(3000, shutdown_timed_out, service);
+            return true;
+        case 1:
+            return shutdown_reply(handle, message, false, "Precondition fail: Not running elevated!");
+        case 2:
+            return shutdown_reply(handle, message, false, "Daemon is not running");
+        default:
+            return shutdown_reply(handle, message, false, "Failed to signal HyperHDR to stop");
+    }
+}
+
 bool service_method_stop(LSHandle* sh, LSMessage* msg, void* data)
 {
-    service_t* service = (service_t*)data;
-    LSError lserror;
-    LSErrorInit(&lserror);
-
-    jvalue_ref jobj = jobject_create();
-    int res = daemon_stop(service);
-    jobject_set(jobj, j_cstr_to_buffer("returnValue"), jboolean_create(res == 0));
-    switch (res) {
-        case 0:
-            jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon stopped successfully"));
-            break;
-        case 1:
-            jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Precondition fail: Not running elevated!"));
-            break;
-        case 2:
-            jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon is not running"));
-            break;
-        default:
-            jobject_set(jobj, j_cstr_to_buffer("status"), jstring_create("Daemon failed to stop, reason: Unknown"));
-    }
-    LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
-
-    j_release(&jobj);
-
-    return true;
+    return request_shutdown(sh, msg, data, false);
 }
 
 bool service_method_version(LSHandle* sh, LSMessage* msg, void* data)
@@ -116,29 +171,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
 
 bool service_method_terminate(LSHandle* sh, LSMessage* msg, void* data)
 {
-    service_t* service = (service_t*)data;
-    LSError lserror;
-    LSErrorInit(&lserror);
-
-    WARN("Terminating");
-
-    int res = daemon_terminate(service);
-
-    jvalue_ref jobj = jobject_create();
-    jobject_set(jobj, j_cstr_to_buffer("returnValue"), jboolean_create(res == 0));
-
-    LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
-
-    j_release(&jobj);
-
-    if (res == 0) {
-        // Stopping mainloop!
-        g_main_loop_quit(gmainLoop);
-    } else {
-        ERR("Failed to terminate self, daemon was not able to stop");
-    }
-
-    return true;
+    return request_shutdown(sh, msg, data, true);
 }
 
 LSMethod methods[] = {
@@ -176,16 +209,13 @@ static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg,
 
     raw_buffer state_buf = jstring_get(state_ref);
     const char* state_str = state_buf.m_str;
-    bool power_active = strcmp(state_str, "Active") == 0;
+    service->power_active = strcmp(state_str, "Active") == 0;
 
-    if (!is_running(service->daemon_pid) && power_active && service->power_paused) {
-        INFO("Resuming service after power pause");
-        service->power_paused = false;
-        daemon_start(service);
-    } else if (is_running(service->daemon_pid) && !power_active && !service->power_paused) {
+    if (service->power_active) {
+        resume_daemon(service);
+    } else if (is_running(service->daemon_pid) && !service->power_paused && !service->shutdown_message) {
         INFO("Shutting down service due to power event...");
-        service->power_paused = true;
-        daemon_stop(service);
+        service->power_paused = daemon_stop(service) == 0;
     }
 
     jstring_free_buffer(state_buf);
@@ -197,6 +227,10 @@ static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg,
 bool service_destroy(LSHandle *handle, service_t *service, LSError *lserror)
 {
     DBG("Cleaning up service...");
+    if (service->shutdown_timeout)
+        g_source_remove(service->shutdown_timeout);
+    if (service->shutdown_message)
+        LSMessageUnref(service->shutdown_message);
     daemon_terminate(service);
 
     if (handle) {
